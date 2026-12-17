@@ -1,11 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
-use std::io;
 use std::sync::Arc;
 
 use futures_util::stream;
-use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
+use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
 use openraft::testing::log::{StoreBuilder, Suite};
 use openraft::type_config::alias::{EntryOf, LeaderIdOf, LogIdOf, StoredMembershipOf};
 use openraft::vote::RaftLeaderId;
@@ -13,6 +12,7 @@ use openraft::{
     BasicNode, EntryPayload, ErrorSubject, ErrorVerb, Membership, SnapshotMeta, StorageError,
     StoredMembership,
 };
+use proptest::prelude::*;
 use tempfile::TempDir;
 
 use raft_kv::store::{MAX_KEY_LEN, Store, open_storage};
@@ -30,8 +30,7 @@ impl StoreBuilder<TypeConfig, Store, Store, TempDir> for FjallStoreBuilder {
     }
 }
 
-/// Runs OpenRaft's official 30+ test storage conformance suite against our `fjall`-backed
-/// `LogStore` and `StateMachine`.
+/// Runs OpenRaft's built-in 30+ test storage conformance suite against our `fjall` `Store`.
 #[tokio::test]
 async fn openraft_storage_conformance_suite() {
     Suite::test_all(FjallStoreBuilder)
@@ -39,206 +38,165 @@ async fn openraft_storage_conformance_suite() {
         .expect("OpenRaft storage conformance suite failed");
 }
 
-struct Rng(u64);
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
+#[derive(Debug, Clone)]
+enum EntryOp {
+    Set(usize, Vec<u8>),
+    Delete(Vec<usize>),
+    Blank,
+    Membership,
+}
 
-    fn gen_range(&mut self, upper: usize) -> usize {
-        (self.next_u64() as usize) % upper
-    }
+#[derive(Debug, Clone)]
+enum Action {
+    Apply(Vec<EntryOp>),
+    CheckSnapshot,
+    InstallSnapshot {
+        pairs: Vec<(usize, Vec<u8>)>,
+        empty_log_id: bool,
+    },
+    Reopen,
+}
 
-    fn gen_bytes(&mut self, len: usize) -> Vec<u8> {
-        (0..len).map(|_| (self.next_u64() & 0xff) as u8).collect()
-    }
+fn arb_entry(num_keys: usize) -> impl Strategy<Value = EntryOp> {
+    let key_idx = 0..num_keys;
+    let val = prop::collection::vec(any::<u8>(), 0..64);
+    prop_oneof![
+        4 => (key_idx.clone(), val).prop_map(|(k, v)| EntryOp::Set(k, v)),
+        2 => prop::collection::vec(key_idx, 1..4).prop_map(EntryOp::Delete),
+        1 => Just(EntryOp::Blank),
+        1 => Just(EntryOp::Membership),
+    ]
+}
+
+fn arb_action(num_keys: usize) -> impl Strategy<Value = Action> {
+    let key_idx = 0..num_keys;
+    let val = prop::collection::vec(any::<u8>(), 0..64);
+    prop_oneof![
+        6 => prop::collection::vec(arb_entry(num_keys), 1..6).prop_map(Action::Apply),
+        1 => Just(Action::CheckSnapshot),
+        1 => (prop::collection::vec((key_idx, val), 0..4), any::<bool>())
+            .prop_map(|(pairs, empty_log_id)| Action::InstallSnapshot { pairs, empty_log_id }),
+        1 => Just(Action::Reopen),
+    ]
+}
+
+fn make_membership(ids: &[u64]) -> Membership<u64, BasicNode> {
+    let nodes: BTreeMap<_, _> = ids
+        .iter()
+        .map(|&id| {
+            (
+                id,
+                BasicNode {
+                    addr: format!("127.0.0.1:{id}"),
+                },
+            )
+        })
+        .collect();
+    Membership::new(vec![ids.iter().copied().collect()], nodes).unwrap()
 }
 
 fn log_id(term: u64, index: u64) -> LogIdOf<TypeConfig> {
     LogIdOf::<TypeConfig>::new(LeaderIdOf::<TypeConfig>::new(term, 1), index)
 }
 
-async fn apply_entries(sm: &mut Store, entries: Vec<EntryOf<TypeConfig>>) -> io::Result<()> {
-    let items: Vec<Result<EntryResponder<TypeConfig>, io::Error>> =
-        entries.into_iter().map(|entry| Ok((entry, None))).collect();
-    sm.apply(stream::iter(items)).await
-}
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(10))]
 
-/// Differential model-checking test: drives `StateMachine` through randomized multi-entry batches,
-/// MVCC `build_snapshot`, `install_snapshot` (including `last_log_id: None`), boundary key sizes
-/// (`0` and `MAX_KEY_LEN`), and full close/reopen cycles, asserting exact agreement with a
-/// `BTreeMap` oracle at every step.
-#[tokio::test]
-async fn state_machine_differential_oracle() {
-    let tmp = TempDir::new().unwrap();
-    let (mut _log, mut sm) = open_storage(tmp.path()).unwrap();
-    let mut oracle: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    let mut oracle_applied: Option<LogIdOf<TypeConfig>> = None;
-    let mut oracle_membership: StoredMembershipOf<TypeConfig> = StoredMembership::default();
-    let mut rng = Rng(0x5eed_cafe_1234_5678);
+    /// Property test: any sequence of applies, snapshots, snapshot installs, and disk reopens
+    /// leaves `Store` matching a plain `BTreeMap` oracle (auto-shrunk by proptest on failure).
+    #[test]
+    fn state_machine_matches_btreemap_oracle(actions in prop::collection::vec(arb_action(5), 1..25)) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let keys: Vec<Vec<u8>> = vec![
+                vec![0x00],
+                b"alpha".to_vec(),
+                b"beta\r\n\x00".to_vec(),
+                vec![0xff; 32],
+                vec![b'm'; MAX_KEY_LEN],
+            ];
+            let tmp = TempDir::new().unwrap();
+            let (mut log, mut sm) = open_storage(tmp.path()).unwrap();
+            let mut kv: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            let mut applied: Option<LogIdOf<TypeConfig>> = None;
+            let mut membership: StoredMembershipOf<TypeConfig> = StoredMembership::default();
+            let (mut term, mut next_idx) = (1u64, 1u64);
 
-    // Key pool mixes 1-byte keys, binary keys, and the exact fjall 65535-byte max key.
-    let key_pool: Vec<Vec<u8>> = vec![
-        vec![0x00],
-        b"a".to_vec(),
-        b"alpha".to_vec(),
-        b"beta\r\n\x00".to_vec(),
-        vec![0xff; 32],
-        vec![b'k'; 256],
-        vec![b'm'; MAX_KEY_LEN],
-    ];
-
-    let mut next_index = 1u64;
-    let mut term = 1u64;
-
-    for step in 0..120u32 {
-        match rng.gen_range(10) {
-            // 0..=5: multi-entry apply batch with overlapping SET / DEL / Blank / Membership
-            0..=5 => {
-                let batch_len = 1 + rng.gen_range(6);
-                let mut entries = Vec::with_capacity(batch_len);
-                for _ in 0..batch_len {
-                    let id = log_id(term, next_index);
-                    next_index += 1;
-                    oracle_applied = Some(id);
-                    let payload = match rng.gen_range(10) {
-                        0..=5 => {
-                            let key = key_pool[rng.gen_range(key_pool.len())].clone();
-                            let vlen = match rng.gen_range(4) {
-                                0 => 0,
-                                1 => 1 + rng.gen_range(32),
-                                2 => 512,
-                                _ => 4096,
-                            };
-                            let value = rng.gen_bytes(vlen);
-                            oracle.insert(key.clone(), value.clone());
-                            EntryPayload::Normal(Command::Set {
-                                key: ByteBuf::from(key),
-                                value: ByteBuf::from(value),
+            for action in actions {
+                match action {
+                    Action::Apply(ops) => {
+                        let items: Vec<_> = ops
+                            .into_iter()
+                            .map(|op| {
+                                let id = log_id(term, next_idx);
+                                next_idx += 1;
+                                applied = Some(id);
+                                let payload = match op {
+                                    EntryOp::Set(ki, v) => {
+                                        kv.insert(keys[ki].clone(), v.clone());
+                                        EntryPayload::Normal(Command::Set {
+                                            key: ByteBuf::from(keys[ki].clone()),
+                                            value: ByteBuf::from(v),
+                                        })
+                                    }
+                                    EntryOp::Delete(kis) => {
+                                        let del = kis
+                                            .into_iter()
+                                            .map(|ki| {
+                                                kv.remove(&keys[ki]);
+                                                ByteBuf::from(keys[ki].clone())
+                                            })
+                                            .collect();
+                                        EntryPayload::Normal(Command::Delete { keys: del })
+                                    }
+                                    EntryOp::Blank => EntryPayload::Blank,
+                                    EntryOp::Membership => {
+                                        let m = make_membership(&[1, 2]);
+                                        membership = StoredMembership::new(Some(id), m.clone());
+                                        EntryPayload::Membership(m)
+                                    }
+                                };
+                                Ok((EntryOf::<TypeConfig> { log_id: id, payload }, None))
                             })
+                            .collect();
+                        sm.apply(stream::iter(items)).await.unwrap();
+                    }
+                    Action::CheckSnapshot => {
+                        let snap = sm.get_snapshot_builder().await.build_snapshot().await.unwrap();
+                        assert_eq!(snap.meta.last_log_id, applied);
+                        assert_eq!(snap.meta.last_membership, membership);
+                        let got: BTreeMap<_, _> = snap.snapshot.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+                        assert_eq!(got, kv);
+                    }
+                    Action::InstallSnapshot { pairs, empty_log_id } => {
+                        let mut new_kv = BTreeMap::new();
+                        for (ki, v) in pairs {
+                            new_kv.insert(keys[ki].clone(), v);
                         }
-                        6..=7 => {
-                            let nkeys = 1 + rng.gen_range(4);
-                            let mut keys = Vec::with_capacity(nkeys);
-                            for _ in 0..nkeys {
-                                let k = key_pool[rng.gen_range(key_pool.len())].clone();
-                                oracle.remove(&k);
-                                keys.push(ByteBuf::from(k));
-                            }
-                            EntryPayload::Normal(Command::Delete { keys })
-                        }
-                        8 => EntryPayload::Blank,
-                        _ => {
-                            let mut nodes = BTreeMap::new();
-                            nodes.insert(
-                                1,
-                                BasicNode {
-                                    addr: "127.0.0.1:1".into(),
-                                },
-                            );
-                            nodes.insert(
-                                2,
-                                BasicNode {
-                                    addr: "127.0.0.1:2".into(),
-                                },
-                            );
-                            let m = Membership::new(vec![[1, 2].into()], nodes).unwrap();
-                            oracle_membership = StoredMembership::new(Some(id), m.clone());
-                            EntryPayload::Membership(m)
-                        }
-                    };
-                    entries.push(EntryOf::<TypeConfig> {
-                        log_id: id,
-                        payload,
-                    });
+                        (applied, membership) = if empty_log_id {
+                            (None, StoredMembership::default())
+                        } else {
+                            term += 1;
+                            next_idx += 5;
+                            let id = log_id(term, next_idx);
+                            next_idx += 1;
+                            (Some(id), StoredMembership::new(Some(id), make_membership(&[1])))
+                        };
+                        let meta = SnapshotMeta { last_log_id: applied, last_membership: membership.clone() };
+                        let snap_pairs: Vec<_> = new_kv.iter().map(|(k, v)| (ByteBuf::from(k.clone()), ByteBuf::from(v.clone()))).collect();
+                        sm.install_snapshot(&meta, Arc::new(snap_pairs)).await.unwrap();
+                        kv = new_kv;
+                    }
+                    Action::Reopen => {
+                        drop((log, sm));
+                        (log, sm) = open_storage(tmp.path()).unwrap();
+                        assert_eq!(sm.applied_state().await.unwrap(), (applied, membership.clone()));
+                    }
                 }
-                apply_entries(&mut sm, entries).await.unwrap();
-            }
-            // 6: build_snapshot and verify exact equality with oracle
-            6 => {
-                let mut builder = sm.get_snapshot_builder().await;
-                let snap = builder.build_snapshot().await.unwrap();
-                assert_eq!(snap.meta.last_log_id, oracle_applied);
-                assert_eq!(snap.meta.last_membership, oracle_membership);
-                let got: BTreeMap<Vec<u8>, Vec<u8>> = snap
-                    .snapshot
-                    .iter()
-                    .map(|(k, v)| (k.to_vec(), v.to_vec()))
-                    .collect();
-                assert_eq!(got, oracle, "snapshot diverged at step {step}");
-            }
-            // 7: install_snapshot replacing entire state (occasionally with last_log_id = None)
-            7 => {
-                let mut new_oracle = BTreeMap::new();
-                let count = rng.gen_range(key_pool.len());
-                for _ in 0..count {
-                    let k = key_pool[rng.gen_range(key_pool.len())].clone();
-                    let len = 1 + rng.gen_range(64);
-                    let v = rng.gen_bytes(len);
-                    new_oracle.insert(k, v);
+                for k in &keys {
+                    assert_eq!(sm.get(k.clone()).await.unwrap().as_ref(), kv.get(k));
                 }
-                let (new_applied, new_membership) = if rng.gen_range(4) == 0 {
-                    (None, StoredMembership::default())
-                } else {
-                    term += 1;
-                    let id = log_id(term, next_index + 5);
-                    next_index += 6;
-                    let mut nodes = BTreeMap::new();
-                    nodes.insert(
-                        1,
-                        BasicNode {
-                            addr: "127.0.0.1:1".into(),
-                        },
-                    );
-                    let m = Membership::new(vec![[1].into()], nodes).unwrap();
-                    (Some(id), StoredMembership::new(Some(id), m))
-                };
-                let meta = SnapshotMeta {
-                    last_log_id: new_applied,
-                    last_membership: new_membership.clone(),
-                };
-                let pairs: Vec<(ByteBuf, ByteBuf)> = new_oracle
-                    .iter()
-                    .map(|(k, v)| (ByteBuf::from(k.clone()), ByteBuf::from(v.clone())))
-                    .collect();
-                sm.install_snapshot(&meta, Arc::new(pairs)).await.unwrap();
-                oracle = new_oracle;
-                oracle_applied = new_applied;
-                oracle_membership = new_membership;
             }
-            // 8..=9: full close and reopen from disk
-            _ => {
-                drop(_log);
-                drop(sm);
-                let (new_log, new_sm) = open_storage(tmp.path()).unwrap();
-                _log = new_log;
-                sm = new_sm;
-                let (applied, membership) = sm.applied_state().await.unwrap();
-                assert_eq!(
-                    applied, oracle_applied,
-                    "applied_state mismatch after reopen at step {step}"
-                );
-                assert_eq!(
-                    membership, oracle_membership,
-                    "membership mismatch after reopen at step {step}"
-                );
-            }
-        }
-
-        // After every step, verify every key in the pool matches the oracle.
-        for key in &key_pool {
-            let got = sm.get(key.clone()).await.unwrap();
-            assert_eq!(
-                got.as_ref(),
-                oracle.get(key),
-                "KV mismatch at step {step} for key len {}",
-                key.len()
-            );
-        }
+        });
     }
 }

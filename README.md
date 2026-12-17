@@ -48,9 +48,9 @@ make verify
 
 | Guarantee | Mechanism | Proved by |
 |---|---|---|
-| Binary-safe framing & DoS cap | Incremental `BytesMut` parser + bounded headers + 4 MiB cap | `resp::tests::*`, `tests/resp_fuzz.rs` (3,000 fuzz cases, chunk-invariance, boundary gauntlet) |
-| Raft log & state-machine storage contract | `fjall` `SyncAll` batches + MVCC snapshots | `tests/storage_conformance.rs` (OpenRaft `Suite::test_all` + randomized `BTreeMap` differential oracle) |
-| No split-brain or stale reads on partition | `ReadIndex` quorum check + single-hop forward guard | `partitioned_leader_rejects_reads_and_writes`, `follower_forwarding_and_isolated_follower_error` |
+| Binary-safe framing & DoS cap | Incremental `BytesMut` parser + bounded headers + 4 MiB cap | `tests/resp_fuzz.rs` (3,000 fuzz cases, chunk-invariance, boundary gauntlet, CBOR check) |
+| Raft log & state-machine storage contract | `fjall` `SyncAll` batches + MVCC snapshots | `tests/storage_conformance.rs` (OpenRaft `Suite::test_all`, `proptest` oracle) |
+| No split-brain or stale reads on partition | `ReadIndex` quorum check + single-hop forward guard | `partitioned_leader_rejects_reads_and_writes`, `follower_forwarding_key_limits_and_large_binary_values` |
 | Linearizability under concurrent faults | Raft quorum + `ReadIndex` + graceful connection draining | `tests/chaos.rs` (concurrent clients + random partitions/restarts + exact linearizability checker) |
-| Log compaction & snapshot integrity | MVCC snapshot + SHA-256 check before atomic install | `snapshot_catchup_and_corrupt_snapshot_rejected`, `snapshot_rebuild_after_restart_catches_up_lagging_follower` |
-| Crash durability & key-size safety | `SyncAll` before `IOFlushed` + key-bounds validation | `sigkill_leader_failover_and_full_reboot_durability`, `oversized_key_rejected_and_large_binary_value_replicates` |
+| Log compaction & snapshot integrity | MVCC snapshot + SHA-256 check before atomic install | `snapshot_corrupt_rejection_and_rebuild_after_restart` |
+| Crash durability & key-size safety | `SyncAll` before `IOFlushed` + key-bounds validation | `sigkill_leader_failover_and_full_reboot_durability`, `follower_forwarding_key_limits_and_large_binary_values` |

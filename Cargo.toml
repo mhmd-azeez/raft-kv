@@ -21,6 +21,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+fastrand = "2"
+proptest = "1"
 tempfile = "3"
 
 [lints.rust]
