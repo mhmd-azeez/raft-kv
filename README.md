@@ -49,7 +49,7 @@ make verify
 | Guarantee | Mechanism | Proved by |
 |---|---|---|
 | Binary-safe framing & DoS cap | Incremental `BytesMut` parser + bounded headers + 4 MiB cap | `tests/resp_fuzz.rs` (3,000 fuzz cases, chunk-invariance, boundary gauntlet, CBOR check) |
-| Raft log & state-machine storage contract | `fjall` `SyncAll` batches + MVCC snapshots | `tests/storage_conformance.rs` (OpenRaft `Suite::test_all`, `proptest` oracle) |
+| Raft log & state-machine storage contract | `fjall` `SyncAll` batches + MVCC snapshots + format-version check | `tests/storage_conformance.rs` (OpenRaft `Suite::test_all`, `proptest` oracle, golden `tests/golden/v1` fixture) |
 | No split-brain or stale reads on partition | `ReadIndex` quorum check + single-hop forward guard | `partitioned_leader_rejects_reads_and_writes`, `follower_forwarding_key_limits_and_large_binary_values` |
 | Linearizability under concurrent faults | Raft quorum + `ReadIndex` + graceful connection draining | `tests/chaos.rs` (concurrent clients + random partitions/restarts + exact linearizability checker) |
 | Log compaction & snapshot integrity | MVCC snapshot + SHA-256 check before atomic install | `snapshot_corrupt_rejection_and_rebuild_after_restart` |

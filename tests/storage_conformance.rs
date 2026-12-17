@@ -1,16 +1,18 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use futures_util::stream;
-use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
+use openraft::impls::Vote;
+use openraft::storage::{IOFlushed, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::testing::log::{StoreBuilder, Suite};
 use openraft::type_config::alias::{EntryOf, LeaderIdOf, LogIdOf, StoredMembershipOf};
 use openraft::vote::RaftLeaderId;
 use openraft::{
-    BasicNode, EntryPayload, ErrorSubject, ErrorVerb, Membership, SnapshotMeta, StorageError,
-    StoredMembership,
+    BasicNode, EntryPayload, ErrorSubject, ErrorVerb, Membership, RaftLogReader, SnapshotMeta,
+    StorageError, StoredMembership,
 };
 use proptest::prelude::*;
 use tempfile::TempDir;
@@ -199,4 +201,149 @@ proptest! {
             }
         });
     }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Regenerates `tests/golden/v1` (run manually with `-- --ignored` only on intentional format bumps).
+#[tokio::test]
+#[ignore]
+async fn regenerate_golden_v1_fixture() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/v1");
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    let (mut log, mut sm) = open_storage(&dir).unwrap();
+
+    log.save_vote(&Vote::new_committed(3, 1)).await.unwrap();
+    let entries = vec![
+        EntryOf::<TypeConfig> {
+            log_id: log_id(1, 1),
+            payload: EntryPayload::Membership(make_membership(&[1, 2, 3])),
+        },
+        EntryOf::<TypeConfig> {
+            log_id: log_id(2, 2),
+            payload: EntryPayload::Normal(Command::Set {
+                key: ByteBuf::from(b"removed".to_vec()),
+                value: ByteBuf::from(b"gone".to_vec()),
+            }),
+        },
+        EntryOf::<TypeConfig> {
+            log_id: log_id(3, 3),
+            payload: EntryPayload::Normal(Command::Set {
+                key: ByteBuf::from(b"hello".to_vec()),
+                value: ByteBuf::from(b"world".to_vec()),
+            }),
+        },
+        EntryOf::<TypeConfig> {
+            log_id: log_id(3, 4),
+            payload: EntryPayload::Normal(Command::Set {
+                key: ByteBuf::from(b"bin".to_vec()),
+                value: ByteBuf::from(vec![0x00, 0x01, 0xff]),
+            }),
+        },
+        EntryOf::<TypeConfig> {
+            log_id: log_id(3, 5),
+            payload: EntryPayload::Normal(Command::Delete {
+                keys: vec![ByteBuf::from(b"removed".to_vec())],
+            }),
+        },
+    ];
+    log.append(entries.clone(), IOFlushed::noop())
+        .await
+        .unwrap();
+    let items: Vec<_> = entries.into_iter().map(|e| Ok((e, None))).collect();
+    sm.apply(stream::iter(items)).await.unwrap();
+    log.purge(log_id(2, 2)).await.unwrap();
+    drop((log, sm));
+    // Reopen once so fjall's journal recovery truncates the 64 MiB pre-allocated sparse tail.
+    drop(open_storage(&dir).unwrap());
+}
+
+/// Opens a committed `fjall` database directory (`tests/golden/v1`) copied into a tempdir and
+/// verifies every Raft metadata field, log entry, and KV value decodes identically—catching
+/// accidental on-disk format breaks. Also verifies incompatible/legacy DBs fail clearly.
+#[tokio::test]
+async fn opens_golden_v1_fixture_and_rejects_incompatible_formats() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/v1");
+    let copy = TempDir::new().unwrap();
+    copy_dir_recursive(&fixture, copy.path());
+
+    let (mut log, mut sm) = open_storage(copy.path()).unwrap();
+    assert_eq!(
+        log.read_vote().await.unwrap(),
+        Some(Vote::new_committed(3, 1))
+    );
+
+    let state = log.get_log_state().await.unwrap();
+    assert_eq!(state.last_purged_log_id, Some(log_id(2, 2)));
+    assert_eq!(state.last_log_id, Some(log_id(3, 5)));
+
+    let tail = log.try_get_log_entries(3..=5).await.unwrap();
+    assert_eq!(tail.len(), 3);
+    assert_eq!(tail[0].log_id, log_id(3, 3));
+    assert_eq!(tail[2].log_id, log_id(3, 5));
+
+    let (applied, membership) = sm.applied_state().await.unwrap();
+    assert_eq!(applied, Some(log_id(3, 5)));
+    assert_eq!(
+        membership,
+        StoredMembership::new(Some(log_id(1, 1)), make_membership(&[1, 2, 3]))
+    );
+    assert_eq!(
+        sm.get(b"hello".to_vec()).await.unwrap().as_deref(),
+        Some(b"world".as_slice())
+    );
+    assert_eq!(
+        sm.get(b"bin".to_vec()).await.unwrap().as_deref(),
+        Some([0x00, 0x01, 0xff].as_slice())
+    );
+    assert_eq!(sm.get(b"removed".to_vec()).await.unwrap(), None);
+    drop((log, sm));
+
+    // Legacy DB (e.g. old JSON vote with no format_version) fails with a clear message.
+    let legacy = TempDir::new().unwrap();
+    {
+        let db = fjall::Database::builder(legacy.path()).open().unwrap();
+        let meta = db
+            .keyspace("meta", fjall::KeyspaceCreateOptions::default)
+            .unwrap();
+        meta.insert("vote", br#"{"leader_id":{"term":1,"node_id":1}}"#)
+            .unwrap();
+    }
+    let err = open_storage(legacy.path())
+        .err()
+        .expect("must reject legacy DB");
+    assert!(
+        err.to_string().contains("legacy storage format"),
+        "got: {err}"
+    );
+
+    // Unknown future format version fails with a clear message.
+    let future = TempDir::new().unwrap();
+    {
+        let db = fjall::Database::builder(future.path()).open().unwrap();
+        let meta = db
+            .keyspace("meta", fjall::KeyspaceCreateOptions::default)
+            .unwrap();
+        meta.insert("format_version", b"raft-kv-cbor-v999").unwrap();
+    }
+    let err = open_storage(future.path())
+        .err()
+        .expect("must reject future DB");
+    assert!(
+        err.to_string().contains("unsupported storage format"),
+        "got: {err}"
+    );
 }

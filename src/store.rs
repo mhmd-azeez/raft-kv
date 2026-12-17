@@ -19,6 +19,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::types::{ByteBuf, Command, Response, TypeConfig, cbor_decode, cbor_encode};
 
 pub const MAX_KEY_LEN: usize = u16::MAX as usize;
+const KEY_FORMAT_VERSION: &[u8] = b"format_version";
+const FORMAT_VERSION: &[u8] = b"raft-kv-cbor-v1";
 const KEY_VOTE: &[u8] = b"vote";
 const KEY_PURGED: &[u8] = b"purged";
 const KEY_LAST_APPLIED: &[u8] = b"last_applied";
@@ -59,10 +61,42 @@ pub fn open_storage(dir: &Path) -> io::Result<(Store, Store)> {
         .open()
         .map_err(io::Error::other)?;
     let opts = || KeyspaceCreateOptions::default().max_memtable_size(8 << 20);
+    let entries = db.keyspace("entries", opts).map_err(io::Error::other)?;
+    let kv = db.keyspace("kv", opts).map_err(io::Error::other)?;
+    let meta = db.keyspace("meta", opts).map_err(io::Error::other)?;
+
+    match meta.get(KEY_FORMAT_VERSION).map_err(io::Error::other)? {
+        Some(v) if v.as_ref() == FORMAT_VERSION => {}
+        Some(v) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported storage format '{}', expected '{}'",
+                    String::from_utf8_lossy(&v),
+                    String::from_utf8_lossy(FORMAT_VERSION),
+                ),
+            ));
+        }
+        None => {
+            let empty = meta.is_empty().map_err(io::Error::other)?
+                && entries.is_empty().map_err(io::Error::other)?
+                && kv.is_empty().map_err(io::Error::other)?;
+            if !empty {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incompatible legacy storage format (missing format_version); wipe data-dir to recreate",
+                ));
+            }
+            let mut b = db.batch().durability(Some(PersistMode::SyncAll));
+            b.insert(&meta, KEY_FORMAT_VERSION, FORMAT_VERSION);
+            b.commit().map_err(io::Error::other)?;
+        }
+    }
+
     let store = Store {
-        entries: db.keyspace("entries", opts).map_err(io::Error::other)?,
-        kv: db.keyspace("kv", opts).map_err(io::Error::other)?,
-        meta: db.keyspace("meta", opts).map_err(io::Error::other)?,
+        entries,
+        kv,
+        meta,
         db,
         snap: Arc::new(Mutex::new(None)),
     };
